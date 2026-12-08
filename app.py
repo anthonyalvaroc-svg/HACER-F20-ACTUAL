@@ -1,5 +1,5 @@
 import streamlit as st
-import zipfile, io, json, os, subprocess, tempfile, math, re, shutil
+import zipfile, io, json, os, subprocess, tempfile, math, re, shutil, time
 import openpyxl
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, AnchorMarker
@@ -15,29 +15,39 @@ from pydantic import BaseModel
 st.set_page_config(page_title="Generador F20 - Aterramiento", layout="wide")
 st.title("⚡ Automatización F20: Informe Técnico de Telecomunicaciones")
 
-# --- BARRA LATERAL: CONFIGURACIÓN DE API KEY ---
-with st.sidebar:
-    st.header("🔑 Configuración de API")
-    secret_key = ""
+# --- PANEL PRINCIPAL: CONFIGURACIÓN MULTICLAVE DE API ---
+with st.expander("🔑 Configuración de Claves API de Gemini (Multiclave y Respaldo)", expanded=True):
+    secret_keys = ""
     try:
-        secret_key = st.secrets.get("GEMINI_API_KEY", "") or os.environ.get("GEMINI_API_KEY", "")
+        secret_keys = (
+            st.secrets.get("GEMINI_API_KEYS", "")
+            or st.secrets.get("GEMINI_API_KEY", "")
+            or os.environ.get("GEMINI_API_KEYS", "")
+            or os.environ.get("GEMINI_API_KEY", "")
+        )
     except Exception:
-        secret_key = os.environ.get("GEMINI_API_KEY", "")
+        secret_keys = os.environ.get("GEMINI_API_KEYS", "") or os.environ.get("GEMINI_API_KEY", "")
 
-    user_api_key = st.text_input(
-        "Ingresa tu Gemini API Key:",
-        value=secret_key,
-        type="password",
-        placeholder="AIzaSy...",
-        help="Obtén tu clave en Google AI Studio (aistudio.google.com)."
-    )
-    if user_api_key:
-        st.success("✅ Clave API lista")
-    else:
-        st.warning("⚠️ Ingresa una clave API para analizar")
-
-    st.divider()
-    st.caption("Soporta ejecución en la nube (.ZIP) y ejecución local en PC (Carpeta directa).")
+    col_api1, col_api2 = st.columns([3, 1])
+    with col_api1:
+        raw_api_keys = st.text_area(
+            "Pega una o varias Gemini API Keys (una por línea o separadas por comas):",
+            value=secret_keys,
+            height=85,
+            placeholder="AIzaSyClave1...\nAIzaSyClave2...",
+            help="El sistema rotará automáticamente entre tus claves y usará modelos de respaldo si hay saturación (503/429)."
+        )
+    with col_api2:
+        modelo_principal = st.selectbox(
+            "Modelo principal:",
+            ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite"],
+            index=0
+        )
+        lista_claves = [k.strip() for k in re.split(r"[\n,;]+", raw_api_keys) if k.strip()]
+        if lista_claves:
+            st.success(f"✅ {len(lista_claves)} clave(s) activa(s)")
+        else:
+            st.warning("⚠️ Ingresa al menos 1 clave API")
 
 if not os.path.exists("plantilla_f20.xlsx"):
     st.error("❌ No se encontró el archivo 'plantilla_f20.xlsx' en la carpeta del proyecto.")
@@ -259,10 +269,15 @@ def ajustar_cantidad_fotos(fotos_lista: list[dict], objetivo_str: str) -> list[d
         return fotos_lista
 
     mapa_objetivo = {
+        "6 fotos": 6,
+        "10 fotos": 10,
         "14 fotos": 14,
         "20 fotos": 20,
+        "26 fotos": 26,
         "30 fotos": 30,
+        "34 fotos": 34,
         "40 fotos": 40,
+        "46 fotos": 46,
         "50 fotos": 50,
     }
     meta = mapa_objetivo.get(objetivo_str, None)
@@ -270,8 +285,8 @@ def ajustar_cantidad_fotos(fotos_lista: list[dict], objetivo_str: str) -> list[d
 
     if meta is None:
         activas = sum(1 for f in fotos_lista if f.get("incluir", True))
-        if activas < min(14, total_disp):
-            meta = min(14, total_disp)
+        if activas < min(6, total_disp):
+            meta = min(6, total_disp)
         elif activas > 50:
             meta = 50
         else:
@@ -304,6 +319,32 @@ def cargar_archivos_desde_zip(zip_bytes: bytes):
                 rutas_validas.append(name)
     return imagenes_dict, textos_internos, rutas_validas
 
+def cargar_archivos_desde_uploaders(archivos_subidos: list):
+    imagenes_dict = {}
+    textos_internos = []
+    rutas_validas = []
+
+    for up_file in archivos_subidos:
+        nombre = up_file.name
+        raw_bytes = up_file.read()
+
+        if nombre.lower().endswith(".zip"):
+            imgs_z, txts_z, rutas_z = cargar_archivos_desde_zip(raw_bytes)
+            imagenes_dict.update(imgs_z)
+            textos_internos.extend(txts_z)
+            rutas_validas.extend(rutas_z)
+        elif nombre.lower().endswith((".txt", ".csv", ".json")):
+            try:
+                textos_internos.append(f"Nota ({nombre}): " + raw_bytes.decode("utf-8", errors="ignore"))
+            except Exception:
+                pass
+        elif nombre.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+            imagenes_dict[nombre] = raw_bytes
+            rutas_validas.append(nombre)
+
+    rutas_validas = list(dict.fromkeys(rutas_validas))
+    return imagenes_dict, textos_internos, rutas_validas
+
 def cargar_archivos_desde_carpeta(ruta_carpeta: str):
     imagenes_dict = {}
     textos_internos = []
@@ -329,37 +370,112 @@ def cargar_archivos_desde_carpeta(ruta_carpeta: str):
                     pass
     return imagenes_dict, textos_internos, rutas_validas
 
-# --- INTERFAZ DE CARGA (ZIP O CARPETA LOCAL) ---
+def generar_con_rotacion_multiclave(claves: list[str], modelo_pref: str, prompt_parts: list):
+    if "rotacion_idx" not in st.session_state:
+        st.session_state["rotacion_idx"] = 0
+
+    start = st.session_state["rotacion_idx"] % len(claves)
+    claves_rotadas = claves[start:] + claves[:start]
+    st.session_state["rotacion_idx"] = (start + 1) % len(claves)
+
+    modelos_orden = [modelo_pref]
+    for m_respaldo in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite"]:
+        if m_respaldo not in modelos_orden:
+            modelos_orden.append(m_respaldo)
+
+    ultimo_error = None
+    for idx_k, api_k in enumerate(claves_rotadas):
+        client = genai.Client(api_key=api_k)
+        for modelo_actual in modelos_orden:
+            for intento in range(2):
+                try:
+                    resp = client.models.generate_content(
+                        model=modelo_actual,
+                        contents=prompt_parts,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            response_schema=RespuestaCompleta,
+                            temperature=0.15
+                        )
+                    )
+                    if resp and resp.text:
+                        return json.loads(resp.text), modelo_actual, idx_k + 1
+                except Exception as e:
+                    ultimo_error = e
+                    err_str = str(e)
+                    if "503" in err_str or "429" in err_str:
+                        time.sleep(1.5 * (intento + 1))
+                        continue
+                    break
+    raise RuntimeError(f"Todas las claves/modelos fallaron. Último detalle: {ultimo_error}")
+
+def guardar_copia_en_raiz(nombre_archivo: str, contenido_bytes: bytes) -> str:
+    carpeta_destino = st.session_state.get("carpeta_raiz_activa", "")
+    if not carpeta_destino or not os.path.isdir(carpeta_destino):
+        carpeta_destino = os.path.join(os.getcwd(), "SALIDA_F20")
+        os.makedirs(carpeta_destino, exist_ok=True)
+    ruta_final = os.path.join(carpeta_destino, nombre_archivo)
+    with open(ruta_final, "wb") as f:
+        f.write(contenido_bytes)
+    return ruta_final
+
+def buscar_ejecutable_libreoffice() -> str | None:
+    soffice_bin = shutil.which("libreoffice") or shutil.which("soffice")
+    if soffice_bin:
+        return soffice_bin
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    cwd_dir = os.getcwd()
+    rutas_posibles = [
+        os.path.join(base_dir, "LibreOfficePortable", "App", "libreoffice", "program", "soffice.exe"),
+        os.path.join(cwd_dir, "LibreOfficePortable", "App", "libreoffice", "program", "soffice.exe"),
+        os.path.join(base_dir, "LibreOffice", "program", "soffice.exe"),
+        os.path.join(cwd_dir, "LibreOffice", "program", "soffice.exe"),
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    ]
+    for r in rutas_posibles:
+        if os.path.exists(r):
+            return r
+    return None
+
+# --- INTERFAZ DE CARGA (IMÁGENES / ZIP O CARPETA LOCAL) ---
 col_modo, col_opt = st.columns([2, 1])
 with col_modo:
     modo_origen = st.radio(
         "📂 Origen de las evidencias:",
-        ["Subir archivo .ZIP (Nube / Local)", "Examinar carpeta local (Solo en PC)"],
+        ["Subir Imágenes y/o .ZIP (Nube / Local)", "Examinar carpeta local (Solo en PC)"],
         horizontal=True
     )
 
 with col_opt:
     opciones_cantidad = [
+        "6 fotos",
+        "10 fotos",
         "14 fotos",
         "20 fotos",
+        "26 fotos",
         "30 fotos",
+        "34 fotos",
         "40 fotos",
+        "46 fotos",
         "50 fotos",
-        "Automático (14 a 50 según el trabajo)"
+        "Automático (6 a 50 según el trabajo)"
     ]
     cantidad_elegida = st.selectbox(
         "📸 Cantidad de fotos a incluir:",
         opciones_cantidad,
-        index=0
+        index=2
     )
 
-zip_file = None
+uploaded_files = None
 ruta_carpeta_local = ""
 
-if modo_origen == "Subir archivo .ZIP (Nube / Local)":
-    zip_file = st.file_uploader(
-        "Sube el archivo .ZIP de la intervención (detectará sitio, fechas, dirección y fotos)",
-        type=["zip"]
+if modo_origen == "Subir Imágenes y/o .ZIP (Nube / Local)":
+    uploaded_files = st.file_uploader(
+        "Sube una o varias imágenes (.JPG, .PNG, .WEBP), notas (.TXT) y/o archivos .ZIP de la intervención:",
+        type=["zip", "jpg", "jpeg", "png", "webp", "txt", "csv", "json"],
+        accept_multiple_files=True
     )
 else:
     if "ruta_carpeta_pc" not in st.session_state:
@@ -374,58 +490,84 @@ else:
             if elegida:
                 st.session_state["ruta_carpeta_pc"] = elegida
             else:
-                st.toast("No se abrió el explorador (si estás en servidor web, usa el modo .ZIP).", icon="ℹ️")
+                st.toast("No se abrió el explorador (si estás en servidor web, usa el modo de subida).", icon="ℹ️")
     with c_ruta:
         ruta_carpeta_local = st.text_input(
             "Ruta de la carpeta en tu PC (ej. D:\\TRABAJOS\\SITIO_01):",
             key="ruta_carpeta_pc"
         )
 
-listo_para_analizar = (zip_file is not None) or (bool(ruta_carpeta_local.strip()) and os.path.isdir(ruta_carpeta_local.strip()))
+# --- OPCIÓN DE LISTA MANUAL DE TRABAJOS REALIZADOS ---
+usar_lista_trabajos = st.checkbox(
+    "📝 Especificar lista de trabajos realizados (si se deja desmarcado, el sistema detecta automáticamente qué trabajos se realizaron)",
+    value=False
+)
+lista_trabajos_manual = ""
+if usar_lista_trabajos:
+    lista_trabajos_manual = st.text_area(
+        "Escribe o pega aquí la lista de trabajos/partidas ejecutadas:",
+        height=110,
+        placeholder="Ejemplo:\n- Suministro e instalación de cable de bajada de cobre 50mm2\n- Instalación de barra equipotencial en base de torre\n- Mantenimiento y ajuste de pozo a tierra\n- Limpieza y desbroce de perímetro"
+    )
+
+listo_para_analizar = (bool(uploaded_files)) or (bool(ruta_carpeta_local.strip()) and os.path.isdir(ruta_carpeta_local.strip()))
 
 if listo_para_analizar and st.button("🚀 Analizar Evidencias y Autocompletar Todo", type="primary"):
-    if not user_api_key.strip():
-        st.error("❌ Por favor, ingresa tu Gemini API Key en la barra lateral izquierda antes de continuar.")
+    if not lista_claves:
+        st.error("❌ Por favor, ingresa al menos una Gemini API Key en el cuadro superior antes de continuar.")
         st.stop()
 
     with st.spinner("Extrayendo metadatos, leyendo Timestamp Camera y redactando informe técnico..."):
-        if zip_file is not None:
-            nombre_origen = zip_file.name
-            imagenes_dict, textos_internos, rutas_validas = cargar_archivos_desde_zip(zip_file.read())
+        if uploaded_files:
+            nombre_origen = uploaded_files[0].name if len(uploaded_files) == 1 else f"Lote_{len(uploaded_files)}_archivos"
+            imagenes_dict, textos_internos, rutas_validas = cargar_archivos_desde_uploaders(uploaded_files)
+            st.session_state["carpeta_raiz_activa"] = ""
         else:
             carpeta_limpia = ruta_carpeta_local.strip()
             nombre_origen = os.path.basename(os.path.normpath(carpeta_limpia))
             imagenes_dict, textos_internos, rutas_validas = cargar_archivos_desde_carpeta(carpeta_limpia)
+            st.session_state["carpeta_raiz_activa"] = carpeta_limpia
 
         if not rutas_validas:
-            st.error("❌ No se encontraron imágenes (.jpg, .png, .webp) en el origen seleccionado.")
+            st.error("❌ No se encontraron imágenes (.jpg, .png, .webp) en los archivos seleccionados.")
             st.stop()
 
         instruccion_cant = (
             f"SELECCIONA EXACTAMENTE {cantidad_elegida.upper()} (o el total disponible si hay menos) distribuidas equilibradamente en los 7 bloques "
-            if cantidad_elegida != "Automático (14 a 50 según el trabajo)"
-            else "SELECCIONA ENTRE 14 Y 50 FOTOS PUNTUALES según la complejidad del trabajo distribuidas en los 7 bloques "
+            if cantidad_elegida != "Automático (6 a 50 según el trabajo)"
+            else "SELECCIONA ENTRE 6 Y 50 FOTOS PUNTUALES según la complejidad del trabajo distribuidas en los 7 bloques "
         )
+
+        if usar_lista_trabajos and lista_trabajos_manual.strip():
+            bloque_actividad = (
+                "LISTA OBLIGATORIA DE TRABAJOS REALIZADOS PROPORCIONADA POR EL USUARIO:\n"
+                f"{lista_trabajos_manual.strip()}\n"
+                "INSTRUCCIÓN CRÍTICA DE SELECCIÓN: Debes escoger prioritariamente las fotografías que evidencien cada uno de los trabajos/actividades listados arriba (antes, durante el proceso y resultado final instalado) y redactar la Sección V detallando exactamente esos trabajos."
+            )
+        else:
+            bloque_actividad = (
+                "DETECCIÓN AUTOMÁTICA DE TRABAJOS: Observa detenidamente todas las fotografías y notas internas para identificar qué trabajos técnicos de telecomunicaciones se ejecutaron en el sitio (ej. suministro e instalación de aterramiento, cable de bajada, barras equipotenciales, mantenimiento preventivo/correctivo, limpieza, pintura, equipos, etc.). Selecciona las fotos que mejor evidencien cada actividad detectada y redacta la Sección V acorde a los trabajos reales observados."
+            )
 
         prompt_parts = [
             f"Actúa como un Ingeniero Especialista Senior en Infraestructura de Telecomunicaciones y Sistemas de Puesta a Tierra. "
             f"Nombre de la carpeta/archivo de intervención: '{nombre_origen}'. "
-            "Actividad: SUMINISTRO E INSTALACIÓN DE ATERRAMIENTO (CABLE DE BAJADA, ATERRAMIENTOS, BARRAS EQUIPOTENCIALES / COLECTORAS). "
+            f"{bloque_actividad} "
             "1) DETECTA AUTOMÁTICAMENTE desde el nombre del archivo/carpeta, notas internas, metadatos EXIF y marcas de agua de Timestamp Camera: "
             "Nombre del Sitio, Código Siterra, Dirección y Coordenadas, Distrito, Provincia, Departamento, Tipo de Torre, Altura, Tipo de Sitio, Ticket, "
             "Fecha Inicio (foto más antigua), Fecha Término (foto más reciente), Horas y Días de ejecución. Si algún dato no aparece, pon '[COMPLETAR]'. "
             f"2) {instruccion_cant} y devuelve TODAS las fotos ordenadas por relevancia técnica en los 7 bloques: "
-            "1=Panorámica del Site, 2=Site General, 3=Equipos, 4=Antes, 5=Proceso de Instalación, "
-            "6=Después (Aterramientos y Barras Instaladas), 7=Finales Panorámicas. "
+            "1=Panorámica del Site, 2=Site General, 3=Equipos, 4=Antes, 5=Proceso de Instalación/Ejecución, "
+            "6=Después (Trabajos y Componentes Instalados), 7=Finales Panorámicas. "
             "Marca incluir=True en las mejores fotos de cada bloque hasta cumplir la cantidad solicitada y incluir=False en repetidas o secundarias. "
             "Cuando 2 fotos complementen una misma partida o detalle técnico (ej. crimpeado + termocontraíble, detalle de barra + conexión), marca combinar_con_siguiente=True en la primera. "
             "Asigna códigos numéricos correlativos por bloque (1.01, 1.02, 2.01...) y descripciones técnicas en MAYÚSCULAS. "
             "3) REDACTA LA SECCIÓN V CON ALTO NIVEL TÉCNICO DE INGENIERÍA DE CAMPO EN MAYÚSCULAS (sin textos genéricos ni cortos): "
             "- v1_lineas (3 párrafos extensos y detallados): "
-            "  Párrafo 1 (ANTECEDENTES E INSPECCIÓN INICIAL): Detallar estado encontrado de la estructura (monopolo/torre autosoportada/ventada), condiciones del sistema de puesta a tierra existente, ausencia o deterioro de cable de bajada de cobre desnudo/aislado, estado de barras colectoras/equipotenciales, cajas de registro y pozos a tierra, presencia de sulfatación, corrosión o falta de continuidad eléctrica. "
-            "  Párrafo 2 (ACCIONES CORRECTIVAS Y EJECUCIÓN TÉCNICA): Detallar paso a paso el suministro, tendido y fijación mecánica del cable de bajada de puesta a tierra en estructura/escalerilla mediante grampas/cintillos resistentes a radiación UV, preparación de extremos, ponchado/crimpeado de terminales de compresión con prensa hidráulica, aislamiento con manga termocontraíble, conexión a barra colectora principal/secundaria con pernería de acero inoxidable, interconexión hacia el sistema de pozo a tierra y aplicación de pasta/gel inhibidor anticorrosivo. "
-            "  Párrafo 3 (VERIFICACIÓN Y RESULTADOS): Detallar inspección mecánica de torque y firmeza de uniones, verificación de continuidad eléctrica entre estructura, barras y malla/pozo a tierra, limpieza del área intervenida y operatividad segura del sistema de protección contra descargas atmosféricas y fallas a tierra. "
-            "- v2_lineas (3 párrafos técnicos de ACCIONES PREVENTIVAS FUTURAS): Inspección periódica semestral de ajuste mecánico de terminales y pernería en barras equipotenciales, limpieza y reaplicación de compuesto antioxidante/anticorrosivo para evitar sulfatación, y medición anual de resistencia de puesta a tierra con telurómetro verificando valores normativos (< 5 ohmios) y continuidad del cable de bajada."
+            "  Párrafo 1 (ANTECEDENTES E INSPECCIÓN INICIAL): Detallar estado encontrado de la estructura e instalaciones existentes antes de la intervención. "
+            "  Párrafo 2 (ACCIONES CORRECTIVAS Y EJECUCIÓN TÉCNICA): Detallar paso a paso los trabajos ejecutados en campo, materiales, herramientas, fijaciones, conexiones y acabados técnicos. "
+            "  Párrafo 3 (VERIFICACIÓN Y RESULTADOS): Detallar inspección mecánica, pruebas de continuidad/operatividad, limpieza del área intervenida y conformidad final. "
+            "- v2_lineas (3 párrafos técnicos de ACCIONES PREVENTIVAS FUTURAS): Recomendaciones periódicas de inspección mecánica, limpieza/protección anticorrosiva y mediciones técnicas normativas."
         ]
 
         for name in rutas_validas:
@@ -447,17 +589,9 @@ if listo_para_analizar and st.button("🚀 Analizar Evidencias y Autocompletar T
         st.session_state["imagenes_dict"] = imagenes_dict
 
         try:
-            client = genai.Client(api_key=user_api_key.strip())
-            resp = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=prompt_parts,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=RespuestaCompleta,
-                    temperature=0.15
-                )
+            resultado_json, modelo_usado, clave_usada = generar_con_rotacion_multiclave(
+                lista_claves, modelo_principal, prompt_parts
             )
-            resultado_json = json.loads(resp.text)
             fotos_ia = resultado_json.get("fotos", [])
 
             existentes = {f.get("archivo", "").replace("\\", "/").split("/")[-1].lower() for f in fotos_ia}
@@ -468,15 +602,17 @@ if listo_para_analizar and st.button("🚀 Analizar Evidencias y Autocompletar T
                         "archivo": r,
                         "bloque": 5,
                         "codigo": "5.99",
-                        "descripcion": "EVIDENCIA ADICIONAL DE TRABAJOS DE ATERRAMIENTO EN CAMPO",
+                        "descripcion": "EVIDENCIA ADICIONAL DE TRABAJOS EN CAMPO",
                         "combinar_con_siguiente": False
                     })
 
             resultado_json["fotos"] = ajustar_cantidad_fotos(fotos_ia, cantidad_elegida)
             st.session_state["resultado"] = resultado_json
             st.session_state["ultima_cantidad_aplicada"] = cantidad_elegida
+            st.session_state["info_ejecucion"] = f"Procesado con {modelo_usado} (Clave #{clave_usada})"
             st.session_state.pop("excel_listo", None)
             st.session_state.pop("pdf_listo", None)
+            st.session_state.pop("paginas_preview", None)
         except Exception as e:
             st.error(f"Detalle del error de API: {e}")
             st.stop()
@@ -505,7 +641,7 @@ def construir_excel_bytes(
     escribir_celda_segura(ws, "G7", altura)
     escribir_celda_segura(ws, "J7", t_sitio)
 
-    # Sección II: Solo sobrescribir si el usuario activó la edición; si no, conserva intacta la plantilla
+    # Sección II: Solo sobrescribir si el usuario activó la edición
     if editar_prov:
         escribir_celda_segura(ws, "C9", prov_c9)
         escribir_celda_segura(ws, "H9", prov_h9)
@@ -640,6 +776,7 @@ def construir_excel_bytes(
 
     fila_actual = 27
     total_filas_fotos = math.ceil(len(cuadros) / 2)
+    cols_con_borde = [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12]
 
     for num_fila_foto, idx in enumerate(range(0, len(cuadros), 2)):
         if num_fila_foto == filas_fotos_pag1 or (
@@ -722,7 +859,7 @@ def construir_excel_bytes(
                 ws.merge_cells(f"{col_item}{fila_actual+3}:{col_desc_fin}{fila_actual+3}")
 
         for r in range(fila_actual, fila_actual + 4):
-            for c in [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12]:
+            for c in cols_con_borde:
                 ws.cell(row=r, column=c).border = border_all
 
         fila_sep = fila_actual + 4
@@ -767,7 +904,7 @@ def construir_excel_bytes(
         ws.merge_cells(f"G{fila_actual+1}:L{fila_actual+1}")
 
         for r in [fila_actual, fila_actual + 1]:
-            for c in [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12]:
+            for c in cols_con_borde:
                 ws.cell(row=r, column=c).border = border_all
 
         fila_fin_impresion = fila_actual + 1
@@ -791,39 +928,62 @@ def construir_excel_bytes(
     return excel_out.getvalue()
 
 def convertir_excel_a_pdf(excel_bytes: bytes) -> bytes | None:
-    soffice_bin = shutil.which("libreoffice") or shutil.which("soffice")
-    if not soffice_bin and os.name == "nt":
-        rutas_win = [
-            r"C:\Program Files\LibreOffice\program\soffice.exe",
-            r"C:\Program Files (x86)\LibreOffice\program\soffice.exe"
-        ]
-        for r in rutas_win:
-            if os.path.exists(r):
-                soffice_bin = r
-                break
-
+    soffice_bin = buscar_ejecutable_libreoffice()
     if not soffice_bin:
-        st.error("❌ LibreOffice no está instalado en este equipo/servidor para convertir a PDF.")
+        st.error(
+            "❌ No se encontró LibreOffice en el sistema ni en la carpeta `LibreOfficePortable`.\n\n"
+            "**Solución definitiva:** Ejecuta `1_instalar_libreoffice.bat` (o instala LibreOffice con "
+            "`winget install --id TheDocumentFoundation.LibreOffice -e`) y vuelve a presionar el botón."
+        )
         return None
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        xlsx_path = os.path.join(tmpdir, "reporte.xlsx")
-        pdf_path = os.path.join(tmpdir, "reporte.pdf")
+    tmpdir = tempfile.mkdtemp(prefix="f20_pdf_")
+    xlsx_path = os.path.abspath(os.path.join(tmpdir, "reporte.xlsx"))
+    pdf_path = os.path.abspath(os.path.join(tmpdir, "reporte.pdf"))
+
+    try:
         with open(xlsx_path, "wb") as f:
             f.write(excel_bytes)
-        try:
-            subprocess.run(
-                [soffice_bin, "--headless", "--convert-to", "pdf", "--outdir", tmpdir, xlsx_path],
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE
-            )
-            if os.path.exists(pdf_path):
-                with open(pdf_path, "rb") as f:
-                    return f.read()
-        except Exception as e:
-            st.error(f"Error al convertir a PDF con LibreOffice: {e}")
-    return None
+
+        cmd = [
+            soffice_bin,
+            "--headless",
+            "--nologo",
+            "--nofirststartwizard",
+            "--convert-to", "pdf",
+            "--outdir", tmpdir,
+            xlsx_path
+        ]
+        if os.name != "nt":
+            user_profile = os.path.join(tmpdir, "lo_profile")
+            cmd.insert(1, f"-env:UserInstallation=file://{user_profile}")
+
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        if os.path.exists(pdf_path):
+            with open(pdf_path, "rb") as f:
+                return f.read()
+        else:
+            st.error(f"❌ LibreOffice no pudo generar el PDF.\nDetalle: {res.stderr or res.stdout}")
+            return None
+    except Exception as e:
+        st.error(f"❌ Error ejecutando LibreOffice: {e}")
+        return None
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+def renderizar_vista_previa_pdf(pdf_bytes: bytes, zoom: float = 1.8) -> list[bytes]:
+    paginas_img = []
+    try:
+        import fitz  # PyMuPDF
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        mat = fitz.Matrix(zoom, zoom)
+        for page in doc:
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            paginas_img.append(pix.tobytes("png"))
+        doc.close()
+    except Exception as e:
+        st.warning(f"⚠️ No se pudo renderizar la vista previa visual ({e}). Instala 'pymupdf' (pip install pymupdf) para ver las hojas aquí.")
+    return paginas_img
 
 # --- EDICIÓN Y EXPORTACIÓN ---
 if "resultado" in st.session_state:
@@ -834,7 +994,8 @@ if "resultado" in st.session_state:
         res["fotos"] = ajustar_cantidad_fotos(res["fotos"], cantidad_elegida)
         st.session_state["ultima_cantidad_aplicada"] = cantidad_elegida
 
-    st.success("✅ Datos técnicos extraídos. Revisa o ajusta cualquier campo antes de exportar:")
+    info_extra = st.session_state.get("info_ejecucion", "")
+    st.success(f"✅ Datos técnicos extraídos ({info_extra}). Revisa o ajusta cualquier campo antes de exportar:")
 
     with st.expander("📋 Sección I, III y IV: Datos Detectados del Sitio y Fechas (Editable)", expanded=True):
         c1, c2, c3 = st.columns(3)
@@ -896,45 +1057,66 @@ if "resultado" in st.session_state:
 
     nombre_base_limpio = re.sub(r'[\\/*?:"<>|]', "_", f"F20_{siterra}_{sitio.replace(' ', '_')}")
 
-    col_btn1, col_btn2 = st.columns(2)
-    with col_btn1:
-        if st.button("⚙️ Preparar Excel F20 (.xlsx)", use_container_width=True):
-            st.session_state["excel_listo"] = construir_excel_bytes(
-                sitio, siterra, ticket, direccion, distrito, provincia, departamento,
-                t_torre, altura, t_sitio, f_inicio, f_termino, dias, h_apertura, h_cierre,
-                editar_prov, prov_c9, prov_h9, prov_c10, prov_h10, prov_k10,
-                v1_edit, v2_edit, fotos_editadas, st.session_state["imagenes_dict"]
-            )
-            st.session_state["nombre_xlsx"] = f"{nombre_base_limpio}.xlsx"
+    st.divider()
+    st.subheader("👁️ Vista Previa del Informe F20 y Descarga")
 
-        if "excel_listo" in st.session_state:
-            st.download_button(
-                label=f"⬇️ Descargar {st.session_state['nombre_xlsx']}",
-                data=st.session_state["excel_listo"],
-                file_name=st.session_state["nombre_xlsx"],
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True
-            )
-
-    with col_btn2:
-        if st.button("⚙️ Preparar PDF Cuadrado (.pdf)", use_container_width=True):
-            with st.spinner("Renderizando PDF cuadrado sin cortes entre bloques..."):
-                excel_temp = construir_excel_bytes(
+    if st.button("👁️ Generar Vista Previa Tal Cual (y preparar Excel / PDF)", type="primary", use_container_width=True):
+        try:
+            with st.spinner("Construyendo documento F20 y renderizando vista previa exacta..."):
+                excel_bytes = construir_excel_bytes(
                     sitio, siterra, ticket, direccion, distrito, provincia, departamento,
                     t_torre, altura, t_sitio, f_inicio, f_termino, dias, h_apertura, h_cierre,
                     editar_prov, prov_c9, prov_h9, prov_c10, prov_h10, prov_k10,
                     v1_edit, v2_edit, fotos_editadas, st.session_state["imagenes_dict"]
                 )
-                pdf_temp = convertir_excel_a_pdf(excel_temp)
-                if pdf_temp:
-                    st.session_state["pdf_listo"] = pdf_temp
-                    st.session_state["nombre_pdf"] = f"{nombre_base_limpio}.pdf"
+                nombre_xlsx = f"{nombre_base_limpio}.xlsx"
+                ruta_copia_xlsx = guardar_copia_en_raiz(nombre_xlsx, excel_bytes)
+                st.session_state["excel_listo"] = excel_bytes
+                st.session_state["nombre_xlsx"] = nombre_xlsx
+                st.session_state["ruta_copia_xlsx"] = ruta_copia_xlsx
 
-        if "pdf_listo" in st.session_state:
-            st.download_button(
-                label=f"⬇️ Descargar {st.session_state['nombre_pdf']}",
-                data=st.session_state["pdf_listo"],
-                file_name=st.session_state["nombre_pdf"],
-                mime="application/pdf",
-                use_container_width=True
-            )
+                pdf_bytes = convertir_excel_a_pdf(excel_bytes)
+                if pdf_bytes:
+                    nombre_pdf = f"{nombre_base_limpio}.pdf"
+                    ruta_copia_pdf = guardar_copia_en_raiz(nombre_pdf, pdf_bytes)
+                    st.session_state["pdf_listo"] = pdf_bytes
+                    st.session_state["nombre_pdf"] = nombre_pdf
+                    st.session_state["ruta_copia_pdf"] = ruta_copia_pdf
+                    st.session_state["paginas_preview"] = renderizar_vista_previa_pdf(pdf_bytes)
+                else:
+                    st.session_state.pop("pdf_listo", None)
+                    st.session_state.pop("paginas_preview", None)
+        except Exception as e:
+            st.error(f"❌ Error al generar el documento: {e}")
+
+    if "excel_listo" in st.session_state or "pdf_listo" in st.session_state:
+        col_dl1, col_dl2 = st.columns(2)
+        with col_dl1:
+            if "excel_listo" in st.session_state:
+                st.success(f"💾 Copia Excel guardada en: `{st.session_state['ruta_copia_xlsx']}`")
+                st.download_button(
+                    label=f"⬇️ Descargar Excel ({st.session_state['nombre_xlsx']})",
+                    data=st.session_state["excel_listo"],
+                    file_name=st.session_state["nombre_xlsx"],
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True
+                )
+        with col_dl2:
+            if "pdf_listo" in st.session_state:
+                st.success(f"💾 Copia PDF guardada en: `{st.session_state['ruta_copia_pdf']}`")
+                st.download_button(
+                    label=f"⬇️ Descargar PDF ({st.session_state['nombre_pdf']})",
+                    data=st.session_state["pdf_listo"],
+                    file_name=st.session_state["nombre_pdf"],
+                    mime="application/pdf",
+                    use_container_width=True
+                )
+
+    if st.session_state.get("paginas_preview"):
+        paginas = st.session_state["paginas_preview"]
+        with st.expander(f"📄 Vista Previa del Documento ({len(paginas)} página(s) A4)", expanded=True):
+            for idx_p, img_pag in enumerate(paginas, start=1):
+                st.caption(f"Página {idx_p} de {len(paginas)}")
+                st.image(img_pag, use_container_width=True)
+                if idx_p < len(paginas):
+                    st.divider()

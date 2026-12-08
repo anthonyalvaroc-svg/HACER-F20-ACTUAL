@@ -3,3 +3,5 @@ openpyxl
 pillow
 google-genai
 pydantic
+pymupdf
+pip install pymupdf pywin32
